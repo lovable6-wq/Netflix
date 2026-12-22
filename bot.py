@@ -23,7 +23,6 @@ CACHE_MIN = 3
 WORKER_SLEEP = 30
 WORKER_COOLDOWN = 10
 
-# Listas de proxies verificadas y actualizadas con frecuencia
 PROXY_SOURCES = [
     "https://raw.githubusercontent.com/stormsia/proxy-list/main/http.txt",
     "https://raw.githubusercontent.com/stormsia/proxy-list/main/socks5.txt",
@@ -113,7 +112,6 @@ def _clean_proxy_line(line: str) -> str | None:
     line = line.strip()
     if not line or line.startswith("#") or ":" not in line:
         return None
-    # Si ya tiene esquema (socks5://, http://), lo dejamos
     if "://" in line:
         scheme, rest = line.split("://", 1)
         if scheme in ("http", "https", "socks4", "socks5"):
@@ -121,7 +119,6 @@ def _clean_proxy_line(line: str) -> str | None:
             if host and port.isdigit():
                 return line
         return None
-    # Si es ip:puerto, asumimos HTTP
     if line.count(":") == 1:
         host, port = line.split(":", 1)
         if host and port.isdigit():
@@ -163,24 +160,28 @@ async def validate_proxy(proxy: str, timeout: float = 8.0) -> bool:
     """
     Valida contra varios endpoints. Un proxy se considera vivo
     si responde 200 en CUALQUIERA de ellos.
+    CORREGIDO: httpx 0.28+ usa proxy=, no proxies=.
     """
     endpoints = [
         "https://api.ipify.org/?format=json",
         "https://ifconfig.me/ip",
         "https://icanhazip.com",
     ]
-    async with httpx.AsyncClient(
-        proxies=proxy,
-        timeout=timeout,
-        follow_redirects=True,
-    ) as c:
-        for url in endpoints:
-            try:
-                r = await c.get(url)
-                if r.status_code == 200:
-                    return True
-            except Exception:
-                continue
+    try:
+        async with httpx.AsyncClient(
+            proxy=proxy,          # <-- corregido: era proxies=
+            timeout=timeout,
+            follow_redirects=True,
+        ) as c:
+            for url in endpoints:
+                try:
+                    r = await c.get(url)
+                    if r.status_code == 200:
+                        return True
+                except Exception:
+                    continue
+    except Exception:
+        return False
     return False
 
 async def pick_live_proxy(max_tries: int = 30) -> str | None:
