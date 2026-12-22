@@ -18,16 +18,17 @@ from seleniumbase import sb_cdp
 TOKEN = os.getenv("DISCORD_TOKEN", "")
 TARGET_URL = "https://nftools.top/tools/nftoken-link/"
 CACHE_FILE = "links_cache.txt"
-CACHE_TARGET = 5           # links a mantener en cola
-CACHE_MIN = 3              # si baja de aquí, el worker se activa
-WORKER_SLEEP = 30          # segundos entre ciclos del worker
-WORKER_COOLDOWN = 10       # segundos tras generar uno
+CACHE_TARGET = 5
+CACHE_MIN = 3
+WORKER_SLEEP = 30
+WORKER_COOLDOWN = 10
 
+# Listas de proxies verificadas y actualizadas con frecuencia
 PROXY_SOURCES = [
-    "https://cdn.jsdelivr.net/gh/proxyscrape/free-proxy-list@main/proxies/all/data.txt",
-    "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/all.txt",
-    "https://raw.githubusercontent.com/stormsia/proxy-list/main/working_proxies.txt",
-    "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+    "https://raw.githubusercontent.com/stormsia/proxy-list/main/http.txt",
+    "https://raw.githubusercontent.com/stormsia/proxy-list/main/socks5.txt",
+    "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/socks5.txt",
+    "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/http.txt",
 ]
 
 VALID_REGIONS = [
@@ -38,14 +39,14 @@ VALID_REGIONS = [
 
 PROXY_CACHE_TTL = 240
 TURNSTILE_WAIT = 15
-TOKEN_WAIT = 60            # subido de 30 a 60
+TOKEN_WAIT = 60
 MAX_PROXY_FAILS = 1
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("nftoken-bot")
 
 # ---------------------------------------------------------------------------
-# HEALTH SERVER (Flask, hilo principal)
+# HEALTH SERVER
 # ---------------------------------------------------------------------------
 
 app = Flask(__name__)
@@ -79,7 +80,6 @@ def cache_push(region: str, links: dict):
     log.info(f"Cache +1 region={region} total={cache_count()}")
 
 def cache_pop() -> dict | None:
-    """Saca la primera línea del txt y la borra."""
     with cache_lock:
         if not os.path.exists(CACHE_FILE):
             return None
@@ -113,14 +113,20 @@ def _clean_proxy_line(line: str) -> str | None:
     line = line.strip()
     if not line or line.startswith("#") or ":" not in line:
         return None
+    # Si ya tiene esquema (socks5://, http://), lo dejamos
     if "://" in line:
-        line = line.split("://", 1)[1]
-    if line.count(":") != 1:
+        scheme, rest = line.split("://", 1)
+        if scheme in ("http", "https", "socks4", "socks5"):
+            host, port = rest.split(":", 1)
+            if host and port.isdigit():
+                return line
         return None
-    host, port = line.split(":", 1)
-    if not host or not port.isdigit():
-        return None
-    return f"{host}:{port}"
+    # Si es ip:puerto, asumimos HTTP
+    if line.count(":") == 1:
+        host, port = line.split(":", 1)
+        if host and port.isdigit():
+            return f"http://{host}:{port}"
+    return None
 
 async def fetch_proxies() -> list[str]:
     async with httpx.AsyncClient(timeout=20, follow_redirects=True) as c:
@@ -132,7 +138,7 @@ async def fetch_proxies() -> list[str]:
                 cleaned = [_clean_proxy_line(l) for l in r.text.splitlines()]
                 cleaned = [p for p in cleaned if p]
                 if cleaned:
-                    log.info(f"Proxies cargados: {len(cleaned)}")
+                    log.info(f"Proxies cargados: {len(cleaned)} desde {url}")
                     return cleaned
             except Exception as e:
                 log.warning(f"Fuente falló: {url} -> {e}")
@@ -153,31 +159,46 @@ def mark_proxy_fail(proxy: str | None):
         return
     _proxy_fails[proxy] = _proxy_fails.get(proxy, 0) + 1
 
-async def validate_proxy(proxy: str, timeout: float = 5.0) -> bool:
-    try:
-        async with httpx.AsyncClient(
-            proxies=f"http://{proxy}",
-            timeout=timeout,
-            follow_redirects=True,
-        ) as c:
-            r = await c.get("http://httpbin.org/ip")
-            return r.status_code == 200
-    except Exception:
-        return False
+async def validate_proxy(proxy: str, timeout: float = 8.0) -> bool:
+    """
+    Valida contra varios endpoints. Un proxy se considera vivo
+    si responde 200 en CUALQUIERA de ellos.
+    """
+    endpoints = [
+        "https://api.ipify.org/?format=json",
+        "https://ifconfig.me/ip",
+        "https://icanhazip.com",
+    ]
+    async with httpx.AsyncClient(
+        proxies=proxy,
+        timeout=timeout,
+        follow_redirects=True,
+    ) as c:
+        for url in endpoints:
+            try:
+                r = await c.get(url)
+                if r.status_code == 200:
+                    return True
+            except Exception:
+                continue
+    return False
 
-async def pick_live_proxy(max_tries: int = 15) -> str | None:
+async def pick_live_proxy(max_tries: int = 30) -> str | None:
     await refresh_proxies_if_needed()
     if not _proxy_cache:
         return None
-    for _ in range(max_tries):
-        candidates = [p for p in _proxy_cache if _proxy_fails.get(p, 0) < MAX_PROXY_FAILS]
-        if not candidates:
-            _proxy_fails.clear()
-            candidates = _proxy_cache
-        proxy = random.choice(candidates)
+    candidates = [p for p in _proxy_cache if _proxy_fails.get(p, 0) < MAX_PROXY_FAILS]
+    if not candidates:
+        _proxy_fails.clear()
+        candidates = _proxy_cache
+    random.shuffle(candidates)
+    for proxy in candidates[:max_tries]:
+        log.info(f"Validando proxy: {proxy}")
         if await validate_proxy(proxy):
+            log.info(f"Proxy VIVO: {proxy}")
             return proxy
         mark_proxy_fail(proxy)
+        log.info(f"Proxy muerto: {proxy}")
     return None
 
 # ---------------------------------------------------------------------------
@@ -222,7 +243,6 @@ def _select_country(sb, region: str) -> bool:
         return False
 
 def _click_generate(sb) -> bool:
-    """Click en el botón de generar con muchos textos posibles."""
     texts = [
         "Generate", "Get Link", "Get NFToken", "Create", "Obtener",
         "Generar", "Get Link Now", "Generate Link", "Create Link",
@@ -234,7 +254,6 @@ def _click_generate(sb) -> bool:
             return True
         except Exception:
             continue
-    # Fallback: cualquier botón que no sea el del país ni el de cerrar
     try:
         sb.click("button:not([role='combobox']):not([aria-label='Close'])")
         return True
@@ -242,32 +261,23 @@ def _click_generate(sb) -> bool:
         return False
 
 def _extract_token(sb) -> tuple[str | None, str]:
-    """
-    Espera el nftoken escarbando TODO el DOM:
-    hrefs, inputs, textareas, code, pre, divs, cualquier texto.
-    """
     deadline = time.time() + TOKEN_WAIT
     while time.time() < deadline:
         sb.sleep(1)
 
-        # 1. JS: recorrer todos los elementos y devolver cualquier texto con nftoken=
         try:
             found = sb.execute_script("""
                 const results = [];
-                // inputs y textareas
                 document.querySelectorAll('input, textarea').forEach(el => {
                     if (el.value && el.value.includes('nftoken=')) results.push(el.value);
                 });
-                // hrefs
                 document.querySelectorAll('a[href]').forEach(el => {
                     if (el.href && el.href.includes('nftoken=')) results.push(el.href);
                 });
-                // cualquier elemento visible que contenga 'nftoken='
                 document.querySelectorAll('code, pre, div, span, p').forEach(el => {
                     const t = el.innerText || el.textContent || '';
                     if (t.includes('nftoken=')) results.push(t);
                 });
-                // también buscar en atributos data-*
                 document.querySelectorAll('*').forEach(el => {
                     for (const attr of el.attributes || []) {
                         if (attr.value && attr.value.includes('nftoken=')) results.push(attr.value);
@@ -282,7 +292,6 @@ def _extract_token(sb) -> tuple[str | None, str]:
         except Exception:
             pass
 
-        # 2. Fallback: HTML crudo
         try:
             html = sb.get_page_source()
             m = re.search(r"nftoken=([A-Za-z0-9_\-]+)", html)
@@ -339,7 +348,6 @@ def generate_links_sync(region: str, proxy: str | None) -> dict:
 
         token, reason = _extract_token(sb)
         if not token:
-            # HTML dump de debug para ver dónde está el token o qué mensaje muestra
             try:
                 log.warning("HTML DUMP: " + sb.get_page_source()[:5000])
             except Exception:
@@ -373,7 +381,7 @@ async def generate_with_retry(region: str, max_retries: int = 3) -> dict:
     return {"ok": False, "error": last_error, "links": {}}
 
 # ---------------------------------------------------------------------------
-# WORKER DE FONDO (rellena el caché solo)
+# WORKER
 # ---------------------------------------------------------------------------
 
 async def cache_worker():
@@ -447,7 +455,7 @@ async def on_ready():
         asyncio.create_task(cache_worker())
 
 # ---------------------------------------------------------------------------
-# ARRANQUE: Flask en el hilo principal, Discord en daemon.
+# ARRANQUE
 # ---------------------------------------------------------------------------
 
 def run_discord():
