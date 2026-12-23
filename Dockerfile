@@ -1,38 +1,17 @@
 FROM python:3.11-slim
-
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    DISPLAY=:99
-
-# Dependencias de sistema para Chrome en modo headless/CDP.
+ENV PYTHONUNBUFFERED=1 DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    wget gnupg ca-certificates fonts-liberation \
-    libasound2 libatk-bridge2.0-0 libatk1.0-0 libcups2 \
-    libdbus-1-3 libdrm2 libgbm1 libgtk-3-0 libnspr4 \
-    libnss3 libx11-xcb1 libxcomposite1 libxdamage1 \
-    libxfixes3 libxkbcommon0 libxrandr2 libxshmfence1 \
-    libpango-1.0-0 libcairo2 xvfb xauth tini \
+    ca-certificates curl \
+    libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 \
+    libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 \
+    libxfixes3 libxrandr2 libgbm1 libasound2 \
+    libpango-1.0-0 libcairo2 \
     && rm -rf /var/lib/apt/lists/*
-
-# Google Chrome estable.
-RUN wget -q -O /tmp/chrome.deb \
-    https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends /tmp/chrome.deb \
-    && rm -f /tmp/chrome.deb \
-    && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /app
-
-COPY requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir -r requirements.txt
-
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt \
+    && python -m playwright install chromium \
+    && python -m playwright install-deps chromium || true
 COPY . .
-
-# Railway inyecta PORT; bot.py lo utiliza para el servidor de health check.
-EXPOSE 8080
-
-# tini como PID 1: sin él, xvfb-run se queda esperando y bot.py no arranca.
-ENTRYPOINT ["tini", "--"]
-CMD ["xvfb-run", "--auto-servernum", "--server-args=-screen 0 1920x1080x24", "python", "-u", "bot.py"]
+RUN mkdir -p /app/data
+CMD ["bash", "-c", "if [ -f /app/bot.py ]; then exec python /app/bot.py; elif [ -f /app/Bot.py ]; then exec python /app/Bot.py; else echo 'no bot.py or Bot.py found'; ls -la /app; exit 1; fi"]
